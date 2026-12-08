@@ -1,0 +1,38 @@
+model_name: CrystalFold
+model_key: crystalfold
+model_version: validation-best-2026-12
+lifecycle: pending
+dates: {benchmark_added: null, paper_published: null}
+authors:
+- name: Rtx09x
+  github: https://github.com/Rtx09x
+repo: https://github.com/Rtx09x/mbdiscovery
+checkpoint_url: https://raw.githubusercontent.com/Rtx09x/mbdiscovery/bb836b8e459a25d0731c2a7708a9110dc8853bb6/crystalfold-best.pt
+license: {code: unspecified, checkpoint: unspecified}
+doi: null
+paper: null
+pr_url: null
+architecture_types: [gnn]
+model_params: 931849
+train_task: S2EFS
+test_task: IS2RE-SR
+targets: EFS_G
+training_sets: [MPF, MDR Phonon PBE]
+notes:
+  training: "MPF plus phonon supervision. Dataset bundle: rtx09x/crystalfold-mpf-phonons-v1, version 1. Phonon structures use the HyFF selection from the MDR PBE release. See the dataset DATA.md for material splits and PhononDB exclusions."
+environment:
+  python_version: '3.14'
+  dependencies: [torch==2.10.0+cu126]
+  find_links: [https://download.pytorch.org/whl/cu126/torch/]
+hyperparams:
+  evaluation:
+    struct_optimizer: FIRE
+    cell_filter: FrechetCellFilter
+    max_steps: 500
+    max_force: 0.05
+    phonons:
+      protocol: phonondb-v1
+      displacement_distance: 0.03
+      save_forces: true
+      max_atoms_per_batch: 768
+metrics: {}
