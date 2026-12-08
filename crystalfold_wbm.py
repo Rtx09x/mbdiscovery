@@ -524,7 +524,7 @@ def worker(rank,run):
     ctx=multiprocessing.get_context("fork")
     canceled=ctx.Event()
     settings=RelaxationSettings()
-    batch_size=64
+    batch_size=128
     max_lanes=2*batch_size
     lanes=min(max_lanes,len(ids))
     class MaterialMap:
