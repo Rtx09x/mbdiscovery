@@ -250,7 +250,7 @@ def bootstrap(source):
              MBD_CACHE_DIR=str(CACHE/"official-data"))
     py=CACHE/"official-env/bin/python"
     if not py.exists(): subprocess.run([uv,"venv","--python","3.14",str(py.parent.parent)],check=True)
-    subprocess.run([uv,"pip","install","--python",str(py),"matbench-discovery==1.4.0"],check=True)
+    subprocess.run([uv,"pip","install","--python",str(py),"matbench-discovery==1.4.0","greenlet>=3.3,<4"],check=True)
     target=Path(env["MBD_CACHE_DIR"])/"wbm/2026-11-19-wbm-summary.csv.gz"
     target.parent.mkdir(parents=True,exist_ok=True)
     if not target.exists(): os.link(fetch("summary"),target)
@@ -388,6 +388,23 @@ class StopShard(BaseException):
     pass
 
 
+def reuse_cell_gradients():
+    # The official FIRE runner requests the same filtered gradient for stepping,
+    # convergence and logging. Cache the upstream result on this fixed PES.
+    from matbench_discovery.ase_relax import CELL_FILTERS
+    from ase.filters import FrechetCellFilter
+    class CachedFrechetCellFilter(FrechetCellFilter):
+        def get_forces(self,**kwargs):
+            if kwargs: return super().get_forces(**kwargs)
+            a=self.atoms
+            key=(id(a.calc),a.positions.tobytes(),a.cell.array.tobytes(),a.numbers.tobytes())
+            if getattr(self,"_cf_force_key",None)!=key:
+                self._cf_forces=super().get_forces().copy()
+                self._cf_force_key=key
+            return self._cf_forces.copy()
+    CELL_FILTERS["FrechetCellFilter"]=CachedFrechetCellFilter
+
+
 def worker(rank,run):
     global np
     import numpy as np
@@ -399,6 +416,8 @@ def worker(rank,run):
     from pymatgen.entries.computed_entries import ComputedEntry
     from matbench_discovery.discovery import RelaxationSettings,run_discovery_shard
     from importlib.metadata import version
+    from greenlet import greenlet,getcurrent
+    reuse_cell_gradients()
     ids=(CACHE/f"ids-{rank}").read_text().splitlines()
     universe=(CACHE/"all-ids").read_text().splitlines()
     with gzip.open(fetch("elements"),"rt") as src:
@@ -408,7 +427,8 @@ def worker(rank,run):
     canceled=threading.Event()
     settings=RelaxationSettings()
     gpu=subprocess.Popen([os.environ["CF_GPU_PY"],__file__,"--gpu",str(rank)],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    max_lanes=48
+    batch_size=32
+    max_lanes=2*batch_size
     lanes=min(max_lanes,len(ids))
     class MaterialMap:
         def __init__(self,conn): self.conn=conn
@@ -429,13 +449,11 @@ def worker(rank,run):
             state=self.neighbor_cache
             state["atoms"]=self.atoms
             g=graph(state)
-            f=Future()
-            requests.put((state,g,f))
-            while not f.done():
-                try: f.result(timeout=.2)
-                except TimeoutError:
-                    if canceled.is_set(): raise StopShard()
-            e,forces,s=f.result()
+            # Suspend just this optimizer, in its producer thread, until its
+            # group has a force request from every live crystal.
+            answer=getcurrent().parent.switch((state,g))
+            if isinstance(answer,Exception): raise answer
+            e,forces,s=answer
             self.results=dict(energy=float(e),forces=forces.astype(float),stress=s.astype(float)*GPa)
     def lane(i,path):
         conn=sqlite3.connect(f"file:{CACHE}/initial-v1.sqlite?mode=ro",uri=True)
@@ -446,6 +464,35 @@ def worker(rank,run):
                 settings=settings,dataset_material_ids=universe,
                 runtime=dict(device="cuda",backend="external-pytorch",hardware="NVIDIA GPU",versions={"matbench-discovery":version("matbench-discovery")}))
         finally: conn.close()
+    def producer(indices,paths):
+        # Two groups per GPU: one can advance ASE while the other is in inference.
+        active=[greenlet(lambda i=i: lane(i,paths[i])) for i in indices]
+        answers=[None]*len(active)
+        first=True
+        try:
+            while active and not canceled.is_set():
+                waiting=[]; jobs=[]
+                for task,answer in zip(active,answers):
+                    if canceled.is_set(): return
+                    job=task.switch() if first else task.switch(answer)
+                    if not task.dead:
+                        waiting.append(task);jobs.append(job)
+                if not jobs: return
+                first=False
+                reply=Future()
+                requests.put((jobs,reply))
+                while not reply.done():
+                    try: reply.result(timeout=.2)
+                    except TimeoutError:
+                        if canceled.is_set(): return
+                answers=reply.result()
+                active=waiting
+        finally:
+            for task in active:
+                if not task.dead:
+                    try: task.throw(StopShard)
+                    except StopShard: pass
+
     def batch(jobs):
         arrays=pack([x[0] for x in jobs],[x[1] for x in jobs])
         send_arrays(gpu.stdin,arrays)
@@ -453,12 +500,15 @@ def worker(rank,run):
         if ans is None: raise RuntimeError("CUDA worker exited; see GPU log")
         if "oom" in ans:
             if len(jobs)==1: raise RuntimeError("A single crystal exceeds GPU memory")
-            mid=len(jobs)//2;batch(jobs[:mid]);batch(jobs[mid:]);return
-        for idx,(state,_,future) in enumerate(jobs):
+            mid=len(jobs)//2
+            return batch(jobs[:mid])+batch(jobs[mid:])
+        answers=[]
+        for idx,(state,_) in enumerate(jobs):
             e=ans["e"][idx]; f=ans["f"][idx,:len(state["atoms"])]; s=ans["s"][idx]
             if not all(np.isfinite(x).all() for x in (e,f,s)):
-                future.set_exception(ValueError("Nonfinite model prediction"))
-            else: future.set_result((e,f,s))
+                answers.append(ValueError("Nonfinite model prediction"))
+            else: answers.append((e,f,s))
+        return answers
     def harvest(paths,offsets,db,inputs):
         rows=[]
         for i,path in enumerate(paths):
@@ -492,29 +542,19 @@ def worker(rank,run):
                 harvest(paths,offsets,db,inputs)
             finally:
                 db.close();inputs.close()
-        pool=ThreadPoolExecutor(max_workers=lanes)
+        groups=[range(i,min(i+batch_size,lanes)) for i in range(0,lanes,batch_size)]
+        pool=ThreadPoolExecutor(max_workers=len(groups))
         writer=ThreadPoolExecutor(max_workers=1)
         saved=writer.submit(save_finished)
-        futures=[pool.submit(lane,i,path) for i,path in enumerate(paths)]
+        futures=[pool.submit(producer,group,paths) for group in groups]
         try:
             while not all(x.done() for x in futures):
                 if (CACHE/"stop").exists(): break
                 for x in futures:
                     if x.done(): x.result()
-                try: jobs=[requests.get(timeout=.03)]
-                except queue.Empty: jobs=[]
-                # Give ready crystals a chance to join one call; do not wait for
-                # the slowest optimizer. Other lanes prepare their next steps concurrently.
-                target=min(32,lanes)
-                deadline=time.monotonic()+.012
-                while jobs and len(jobs)<target:
-                    try: jobs.append(requests.get_nowait())
-                    except queue.Empty:
-                        left=deadline-time.monotonic()
-                        if left<=0: break
-                        try: jobs.append(requests.get(timeout=left))
-                        except queue.Empty: break
-                if jobs: batch(jobs)
+                try: jobs,reply=requests.get(timeout=.05)
+                except queue.Empty: pass
+                else: reply.set_result(batch(jobs))
                 if saved.done(): saved.result()
             if not (CACHE/"stop").exists():
                 for x in futures: x.result()
