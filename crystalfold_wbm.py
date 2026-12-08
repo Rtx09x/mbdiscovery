@@ -14,9 +14,10 @@ import subprocess
 import sys
 import struct
 import tempfile
-import queue
+import socket
+import selectors
 import threading
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import ThreadPoolExecutor
 import time
 import warnings
 from pathlib import Path
@@ -29,6 +30,8 @@ MAX_STEPS = 500
 FMAX = 0.05
 # Pinned Matbench Discovery 1.4.0 data and score convention.
 FILES = {
+    "phonon cells": (52179965,"0b149802835e260aa3ab0c7e3c88625b"),
+    "phonon reference": (68221426,"e9a0addbe4d0c163fd66736e40f0408a"),
     "initial": (53161835,"b809f101dd42a745ec2baabe7eb16f11"),
     "metadata": (53161832,"655b7a9c368e136dd8747f1ef8002e7a"),
     "summary": (71653870,"e63906af07b0408ee3eaa7028aa02d27"),
@@ -176,7 +179,7 @@ def file_md5(path):
 def fetch(name):
     import urllib.request
     fid,digest=FILES[name]
-    path=CACHE/f"{fid}.gz"
+    path=CACHE/(f"{fid}.extxyz" if name=="phonon cells" else f"{fid}.gz")
     if path.exists() and file_md5(path)==digest: return path
     for base in ("https://ndownloader.figshare.com/files/","https://api.figshare.com/v2/file/download/"):
         try:
@@ -373,6 +376,23 @@ def recv_arrays(stream):
     return arrays
 
 
+def ready_batches(selector):
+    # Each producer has at most one outstanding request. A ready group can run
+    # while the others build neighbor lists and advance their ASE optimizers.
+    try:
+        while selector.get_map():
+            for key,_ in selector.select():
+                arrays=recv_arrays(key.data)
+                if arrays is not None:
+                    yield key.data,arrays
+                else:
+                    selector.unregister(key.fileobj)
+                    key.data.close()
+                    key.fileobj.close()
+    finally:
+        selector.close()
+
+
 def gpu_service(rank):
     imports()
     torch.set_num_threads(1)
@@ -384,13 +404,16 @@ def gpu_service(rank):
     tick=time.monotonic()
     count=calls=0
     inference_time=0.
-    while (arrays:=recv_arrays(sys.stdin.buffer)) is not None:
+    sockets=[socket.socket(fileno=int(fd)) for fd in os.environ["CF_FEED_FDS"].split(",")]
+    selector=selectors.DefaultSelector()
+    for sock in sockets: selector.register(sock,selectors.EVENT_READ,sock.makefile("rwb"))
+    for stream,arrays in ready_batches(selector):
         started=time.monotonic()
         try:
             e,f,s,cf=infer(model,arrays,device)
         except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache();send_arrays(sys.stdout.buffer,dict(oom=np.array(1)));continue
-        send_arrays(sys.stdout.buffer,dict(e=e,f=f,s=s,cf=cf))
+            torch.cuda.empty_cache();send_arrays(stream,dict(oom=np.array(1)));continue
+        send_arrays(stream,dict(e=e,f=f,s=s,cf=cf))
         count+=len(e);calls+=1
         inference_time+=time.monotonic()-started
         if time.monotonic()-tick>8:
@@ -487,14 +510,21 @@ def worker(rank,run):
     reuse_cell_gradients()
     ids=(CACHE/f"ids-{rank}").read_text().splitlines()
     universe=(CACHE/"all-ids").read_text().splitlines()
+    # Every official shard hashes the same ordered 256,963 IDs at startup.
+    import matbench_discovery.discovery as discovery
+    hash_ids=discovery.material_id_hash
+    universe_hash=hash_ids(universe)
+    discovery.material_id_hash=lambda ids: universe_hash if ids is universe else hash_ids(ids)
     with gzip.open(fetch("elements"),"rt") as src:
         refs={k:ComputedEntry.from_dict(v).energy_per_atom for k,v in json.load(src).items()}
     compat=MaterialsProject2020Compatibility()
-    requests=queue.Queue()
-    canceled=threading.Event()
+    import multiprocessing
+    # The official worker has no CUDA context. Fork its CPU-only ASE state before
+    # starting any threads. Each group can then build its next batch on its own core.
+    ctx=multiprocessing.get_context("fork")
+    canceled=ctx.Event()
     settings=RelaxationSettings()
-    gpu=subprocess.Popen([os.environ["CF_GPU_PY"],__file__,"--gpu",str(rank)],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    batch_size=32
+    batch_size=64
     max_lanes=2*batch_size
     lanes=min(max_lanes,len(ids))
     class MaterialMap:
@@ -507,6 +537,19 @@ def worker(rank,run):
             return a
     class CrystalCalculator(Calculator):
         implemented_properties=["energy","forces","stress"]
+
+        def check_state(self,atoms,tol=1e-15):
+            # All three predictions are calculated together. ASE asks for each
+            # separately at identical coordinates, including during FIRE logging.
+            prior=self.atoms
+            if (prior is not None and atoms.arrays.keys()==prior.arrays.keys()=={"positions","numbers"}
+                    and np.array_equal(atoms.positions,prior.positions)
+                    and np.array_equal(atoms.cell.array,prior.cell.array)
+                    and np.array_equal(atoms.numbers,prior.numbers)
+                    and np.array_equal(atoms.pbc,prior.pbc)):
+                return []
+            return super().check_state(atoms,tol)
+
         def calculate(self,atoms=None,properties=None,system_changes=all_changes):
             if canceled.is_set(): raise StopShard()
             super().calculate(atoms,properties,system_changes)
@@ -534,8 +577,9 @@ def worker(rank,run):
                 settings=settings,dataset_material_ids=universe,
                 runtime=dict(device="cuda",backend="external-pytorch",hardware="NVIDIA GPU",versions={"matbench-discovery":version("matbench-discovery")}))
         finally: conn.close()
-    def producer(indices,paths):
+    def producer(indices,paths,sock):
         # Two groups per GPU: one can advance ASE while the other is in inference.
+        stream=sock.makefile("rwb")
         active=[greenlet(lambda i=i: lane(i,paths[i])) for i in indices]
         answers=[None]*len(active)
         first=True
@@ -549,29 +593,27 @@ def worker(rank,run):
                         waiting.append(task);jobs.append(job)
                 if not jobs: return
                 first=False
-                reply=Future()
-                requests.put((jobs,reply))
-                while not reply.done():
-                    try: reply.result(timeout=.2)
-                    except TimeoutError:
-                        if canceled.is_set(): return
-                answers=reply.result()
+                answers=batch(jobs,stream)
                 active=waiting
+        except StopShard:
+            if not canceled.is_set(): raise
         finally:
             for task in active:
                 if not task.dead:
                     try: task.throw(StopShard)
                     except StopShard: pass
+            stream.close()
+            sock.close()
 
-    def batch(jobs):
+    def batch(jobs,stream):
         arrays=pack([x[0] for x in jobs],[x[1] for x in jobs])
-        send_arrays(gpu.stdin,arrays)
-        ans=recv_arrays(gpu.stdout)
+        send_arrays(stream,arrays)
+        ans=recv_arrays(stream)
         if ans is None: raise RuntimeError("CUDA worker exited; see GPU log")
         if "oom" in ans:
             if len(jobs)==1: raise RuntimeError("A single crystal exceeds GPU memory")
             mid=len(jobs)//2
-            return batch(jobs[:mid])+batch(jobs[mid:])
+            return batch(jobs[:mid],stream)+batch(jobs[mid:],stream)
         answers=[]
         for idx,(state,_) in enumerate(jobs):
             e=ans["e"][idx]; f=ans["f"][idx,:len(state["atoms"])]; s=ans["s"][idx]
@@ -613,26 +655,48 @@ def worker(rank,run):
             finally:
                 db.close();inputs.close()
         groups=[range(i,min(i+batch_size,lanes)) for i in range(0,lanes,batch_size)]
-        pool=ThreadPoolExecutor(max_workers=len(groups))
-        writer=ThreadPoolExecutor(max_workers=1)
-        saved=writer.submit(save_finished)
-        futures=[pool.submit(producer,group,paths) for group in groups]
+        # Pass one socket per independent producer straight to the CUDA process.
+        # There is no parent-side repacking or forwarding of neighbor arrays.
+        children=[]
+        sockets=[]
+        gpu=None
         try:
-            while not all(x.done() for x in futures):
-                if (CACHE/"stop").exists(): break
-                for x in futures:
-                    if x.done(): x.result()
-                try: jobs,reply=requests.get(timeout=.05)
-                except queue.Empty: pass
-                else: reply.set_result(batch(jobs))
-                if saved.done(): saved.result()
-            if not (CACHE/"stop").exists():
-                for x in futures: x.result()
+            for group in groups:
+                gpu_end,cpu_end=socket.socketpair()
+                child=ctx.Process(target=producer,args=(group,paths,cpu_end))
+                child.start()
+                cpu_end.close()
+                children.append(child)
+                sockets.append(gpu_end)
+            fds=[sock.fileno() for sock in sockets]
+            env=dict(os.environ,CF_FEED_FDS=",".join(map(str,fds)))
+            gpu=subprocess.Popen([os.environ["CF_GPU_PY"],__file__,"--gpu",str(rank)],
+                                 pass_fds=fds,env=env)
+            for sock in sockets: sock.close()
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                saved=writer.submit(save_finished)
+                try:
+                    while any(child.is_alive() for child in children):
+                        if (CACHE/"stop").exists(): canceled.set()
+                        if saved.done(): saved.result()
+                        if any(child.exitcode not in (0,None) for child in children):
+                            raise RuntimeError("A crystal feeder exited unexpectedly")
+                        if gpu.poll() not in (None,0): raise RuntimeError("CUDA service failed")
+                        time.sleep(.1)
+                    if any(child.exitcode for child in children): raise RuntimeError("Crystal feeder failed")
+                finally:
+                    finished.set()
+                saved.result()
         finally:
-            canceled.set();pool.shutdown(wait=True)
-            gpu.stdin.close();gpu.wait()
-            finished.set()
-            writer.shutdown(wait=True);saved.result()
+            canceled.set()
+            for sock in sockets: sock.close()
+            for child in children:
+                child.join(timeout=2)
+                if child.is_alive(): child.terminate();child.join()
+            if gpu is not None:
+                gpu.wait(timeout=30)
+                if gpu.returncode: raise RuntimeError("CUDA service failed")
+
 
 
 def references():
@@ -696,6 +760,131 @@ def status(stage,**fields):
     atomic_json(CACHE/"board.json",dict(stage=stage,**fields))
 
 
+def geometry_scores(run):
+    import zlib
+    from pymatgen.core import Structure
+    from pymatgen.analysis.structure_matcher import StructureMatcher
+    from matbench_discovery.metrics.geo_opt import RMSD_AUC_CUTOFF
+
+    matcher=StructureMatcher(stol=1.0,scale=False)
+    with db_open(run) as db, gzip.open(fetch("metadata"),"rt") as reference:
+        done={mid for mid, in db.execute("select id from geometry_scores")}
+        rows=[]
+        for line in reference:
+            if (CACHE/"stop").exists(): break
+            record=json.loads(line)
+            mid=record["material_id"]
+            if mid in done: continue
+            packed,=db.execute("select geometry from predictions where id=?",(mid,)).fetchone()
+            rmsd=None
+            if packed:
+                z,cell,frac=json.loads(zlib.decompress(packed))
+                pred=Structure(cell,z,frac)
+                truth=Structure.from_dict(record["computed_structure_entry"]["structure"])
+                match=matcher.get_rms_dist(pred,truth)
+                if match is not None: rmsd=float(match[0])
+            value=0. if rmsd is None else max(0.,1-rmsd/RMSD_AUC_CUTOFF)
+            rows.append((mid,rmsd,value))
+            if len(rows)==128:
+                with db: db.executemany("insert into geometry_scores values(?,?,?)",rows)
+                rows.clear()
+        with db: db.executemany("insert into geometry_scores values(?,?,?)",rows)
+
+
+def conductivity_scores(rank,run):
+    import pandas as pd
+    import zlib
+    from matbench_discovery import json_ready
+    global np
+    import numpy as np
+    from ase.calculators.calculator import Calculator,all_changes
+    from ase.units import GPa
+    from matbench_discovery.enums import Key
+    from matbench_discovery.metrics.phonons import calc_kappa_metrics_from_dfs
+    from matbench_discovery.phonons import read_kappa_json
+    from matbench_discovery.phonons.adapters import StandardKappaAdapter
+    from matbench_discovery.phonons.pipeline import KappaSettings,calculate_kappa_for_structure,load_phonondb_atoms
+
+    structures=load_phonondb_atoms(str(fetch("phonon cells")),model_key="crystalfold")
+    reference=read_kappa_json(str(fetch("phonon reference")))
+    if set(reference.index)!=set(structures): raise ValueError("PhononDB reference IDs differ")
+    settings=KappaSettings(save_forces=False)
+    gpu_end,cpu_end=socket.socketpair()
+    fd=gpu_end.fileno()
+    gpu=subprocess.Popen([os.environ["CF_GPU_PY"],__file__,"--gpu",str(rank)],pass_fds=[fd],
+                         env=dict(os.environ,CF_FEED_FDS=str(fd)))
+    gpu_end.close()
+    class PhononCalculator(Calculator):
+        implemented_properties=["energy","forces","stress"]
+        def calculate(self,atoms=None,properties=None,system_changes=all_changes):
+            if (CACHE/"stop").exists(): raise StopShard()
+            super().calculate(atoms,properties,system_changes)
+            state={"atoms":self.atoms}
+            send_arrays(stream,pack([state],[graph(state)]))
+            ans=recv_arrays(stream)
+            if ans is None or "oom" in ans: raise RuntimeError("Phonon GPU request failed")
+            self.results=dict(energy=float(ans["e"][0]),forces=ans["f"][0].astype(float),
+                              stress=ans["s"][0].astype(float)*GPa)
+    try:
+        with cpu_end.makefile("rwb") as stream, db_open(run) as db:
+            ids=sorted(structures)[rank::int(os.environ["CF_GPU_COUNT"])]
+            for mid in ids:
+                if (CACHE/"stop").exists(): break
+                if db.execute("select 1 from conductivity_scores where id=?",(mid,)).fetchone(): continue
+                result=calculate_kappa_for_structure(atoms=structures[mid],calculator=PhononCalculator(),
+                                                     adapter=StandardKappaAdapter(),settings=settings)
+                if gpu.poll() is not None: raise RuntimeError("Phonon inference process exited")
+                if result.error and ("Phonon GPU request failed" in result.error or "ModuleNotFoundError" in result.error):
+                    raise RuntimeError(result.error)
+                frame=pd.DataFrame([result.result]).set_index(str(Key.mat_id))
+                scored=calc_kappa_metrics_from_dfs(frame,reference)
+                value=float(scored.loc[mid,Key.srme])
+                if not math.isfinite(value) or not 0<=value<=2: raise ValueError("Invalid thermal score")
+                record=json.dumps(json_ready(result.result,nan_to_none=True),separators=(",",":"),allow_nan=False)
+                with db: db.execute("insert into conductivity_scores values(?,?,?,?)",
+                                    (mid,value,result.error,zlib.compress(record.encode())))
+    except StopShard:
+        pass
+    finally:
+        cpu_end.close()
+        gpu.wait(timeout=30)
+
+
+def cps_status(db,data):
+    f1=data["scores"]["Unique prototypes"].get("CrystalFold",{}).get("F1")
+    ng,geo=db.execute("select count(*),avg(value) from geometry_scores").fetchone()
+    nk,kappa=db.execute("select count(*),avg(value) from conductivity_scores").fetchone()
+    complete=data["attempted"]==N and ng==N and nk==103
+    cps=None if not complete or f1 is None else .5*f1+.1*geo+.4*(1-kappa/2)
+    return dict(score=cps,f1=f1,geo=geo,geo_count=ng,kappa=kappa,kappa_count=nk)
+
+
+def finish_cps(source,run,db,data,label):
+    if data["cps"]["score"] is not None: return
+    tasks=[]
+    if data["cps"]["geo_count"]<N: tasks.append(["--geometry",str(run)])
+    if data["cps"]["kappa_count"]<103:
+        fetch("phonon cells");fetch("phonon reference")
+        tasks.extend(["--conductivity",str(i),str(run)] for i in range(int(os.environ["CF_GPU_COUNT"])))
+    processes=[]
+    try:
+        for args in tasks: processes.append(subprocess.Popen([sys.executable,"-I",str(source),*args]))
+        while any(p.poll() is None for p in processes):
+            if any(p.poll() not in (None,0) for p in processes): raise RuntimeError("CPS evaluation worker failed")
+            data["cps"]=cps_status(db,data)
+            status("Scoring geometry and thermal conductivity",**data,baseline=label)
+            if (CACHE/"stop").exists(): break
+            time.sleep(3)
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+    data["cps"]=cps_status(db,data)
+    if not (CACHE/"stop").exists() and (any(p.returncode for p in processes) or data["cps"]["score"] is None):
+        raise RuntimeError("Incomplete geometry or PhononDB coverage")
+
+
 def controller(source):
     global np
     import numpy as np
@@ -721,13 +910,19 @@ def controller(source):
     db=db_open(run)
     with db:
         db.execute("create table if not exists predictions(id text primary key, formation real, energy real, converged integer, steps integer, error text, geometry blob)")
+        for table in ("geometry_scores","conductivity_scores"):
+            fields="rmsd real,value real not null" if table=="geometry_scores" else "value real not null,error text,record blob not null"
+            db.execute(f"create table if not exists {table}(id text primary key,{fields})")
         # The dashboard scans this narrow index instead of reading compressed structures.
         db.execute("create index if not exists dashboard on predictions(id,formation,converged,error)")
     for old in INPUT.rglob("manifest.json"):
         if old.parent.name!=run.name or not (old.parent/"results.sqlite").is_file(): continue
         if json.loads(old.read_text()).get("settings")!=settings: continue
         db.execute("attach database ? as old",(str(old.parent/"results.sqlite"),))
-        with db: db.execute("insert or ignore into predictions select * from old.predictions")
+        with db:
+            for table in ("predictions","geometry_scores","conductivity_scores"):
+                if db.execute("select 1 from old.sqlite_master where type='table' and name=?",(table,)).fetchone():
+                    db.execute(f"insert or ignore into {table} select * from old.{table}")
         db.execute("detach database old")
     done={x[0] for x in db.execute("select id from predictions")}
     if not done.issubset(ref.index): raise ValueError("Foreign IDs in resumed evaluation")
@@ -749,6 +944,7 @@ def controller(source):
                     raise RuntimeError(f"GPU {rank} failed:\n"+(run/f"gpu-{rank}.log").read_text(errors="replace")[-3000:])
             running=any(p.poll() is None for p in procs)
             data=snapshot(db,ref,label)
+            data["cps"]=cps_status(db,data)
             n=data["attempted"]; rate=(n-len(done))/max(1,time.monotonic()-start)
             gpu=[json.loads(p.read_text()) for p in sorted(CACHE.glob("gpu-*.json"))]
             status("Relaxing and scoring" if running else "Finishing",**data,baseline=label,
@@ -758,7 +954,7 @@ def controller(source):
                 break
             time.sleep(12)
     finally:
-        (CACHE/"stop").touch()
+        if any(p.poll() is None for p in procs): (CACHE/"stop").touch()
         for p in procs:
             if p.poll() is None:
                 try: p.wait(timeout=30)
@@ -769,6 +965,18 @@ def controller(source):
     if complete:
         status("Exporting predictions and relaxed structures",**data,baseline=label)
         export(db,run)
+        if not user_stopped: finish_cps(source,run,db,data,label)
+        complete=data["cps"]["score"] is not None
+        if complete:
+            import zlib
+            tmp=run/"phonondb-103.json.gz.tmp"
+            with gzip.open(tmp,"wb") as out:
+                out.write(b"[")
+                for index,(blob,) in enumerate(db.execute("select record from conductivity_scores order by id")):
+                    if index: out.write(b",")
+                    out.write(zlib.decompress(blob))
+                out.write(b"]")
+            tmp.replace(run/"phonondb-103.json.gz")
     db.close()
     atomic_json(run/"scores.json",dict(complete=complete,baseline=label,**data))
     status("Evaluation complete" if complete else "Paused · finished crystals saved",**data,baseline=label)
@@ -792,6 +1000,12 @@ def render_board(d):
             eta=d.get("eta_hours")
             parts.append(f" · {d['per_hour']:,} crystals/h · ETA {eta if eta is not None else '—'} h")
         parts.append("</small></section>")
+        if cps:=d.get("cps"):
+            score=metric(cps["score"]) if cps["score"] is not None else "Pending"
+            parts.append(f"<section><h4>Homepage CPS · {score}</h4>"
+                         f"Discovery F1 (50%) {metric(cps['f1'])} · Geometry AUC (10%) {metric(cps['geo'])} "
+                         f"({cps['geo_count']:,}/{N:,}) · Thermal κ-SRME (40%) {metric(cps['kappa'])} "
+                         f"({cps['kappa_count']}/103)</section>")
         for model in ["CrystalFold",d.get("baseline")]:
             if not model: continue
             heading="CrystalFold scores" if model=="CrystalFold" else esc(model)+" comparison · same crystals"
@@ -851,6 +1065,8 @@ def notebook():
 
 if __name__=="__main__":
     if "--worker" in sys.argv: worker(int(sys.argv[-2]),Path(sys.argv[-1]))
+    elif "--geometry" in sys.argv: geometry_scores(Path(sys.argv[-1]))
+    elif "--conductivity" in sys.argv: conductivity_scores(int(sys.argv[-2]),Path(sys.argv[-1]))
     elif "--gpu" in sys.argv: gpu_service(int(sys.argv[-1]))
     elif "--official" in sys.argv: controller(Path(__file__).resolve())
     elif "--control" in sys.argv: bootstrap(Path(__file__).resolve())
