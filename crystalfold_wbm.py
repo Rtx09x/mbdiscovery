@@ -12,7 +12,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import io
 import struct
 import tempfile
 import queue
@@ -331,19 +330,29 @@ def db_open(run):
 
 
 def send_arrays(stream,arrays):
-    buf=io.BytesIO()
-    np.savez(buf,**arrays)
-    data=buf.getbuffer()
-    stream.write(struct.pack("<Q",len(data)));stream.write(data);stream.flush()
+    # Length-prefixed metadata followed by contiguous buffers. This local pipe is
+    # shared by different Python/NumPy versions; no pickle or ZIP encoding.
+    arrays={key:np.ascontiguousarray(v) for key,v in arrays.items()}
+    header=json.dumps([(key,v.dtype.str,v.shape) for key,v in arrays.items()]).encode()
+    stream.write(struct.pack("<I",len(header)))
+    stream.write(header)
+    for value in arrays.values():
+        if value.size: stream.write(memoryview(value).cast("B"))
+    stream.flush()
 
 
 def recv_arrays(stream):
-    header=stream.read(8)
-    if not header: return None
-    if len(header)!=8: raise EOFError("Truncated GPU response")
-    length,=struct.unpack("<Q",header)
-    with np.load(io.BytesIO(stream.read(length)),allow_pickle=False) as result:
-        return {key:result[key] for key in result.files}
+    prefix=stream.read(4)
+    if not prefix: return None
+    if len(prefix)!=4: raise EOFError("Incomplete GPU message")
+    length,=struct.unpack("<I",prefix)
+    arrays={}
+    for key,dtype,shape in json.loads(stream.read(length)):
+        value=np.empty(shape,dtype=dtype)
+        if value.size and stream.readinto(memoryview(value).cast("B"))!=value.nbytes:
+            raise EOFError("Incomplete GPU array")
+        arrays[key]=value
+    return arrays
 
 
 def gpu_service(rank):
@@ -354,19 +363,25 @@ def gpu_service(rank):
     state=torch.load(CACHE/"weights.pt",map_location="cpu",weights_only=True)
     model=model_class()(state["chem"].numpy(),state["refs"].numpy())
     model.load_state_dict(state);model.to(device).eval().requires_grad_(False)
-    tick=0; count=0
+    tick=time.monotonic()
+    count=calls=0
+    inference_time=0.
     while (arrays:=recv_arrays(sys.stdin.buffer)) is not None:
+        started=time.monotonic()
         try:
             e,f,s=infer(model,arrays,device)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache();send_arrays(sys.stdout.buffer,dict(oom=np.array(1)));continue
         send_arrays(sys.stdout.buffer,dict(e=e,f=f,s=s))
-        count+=len(e)
+        count+=len(e);calls+=1
+        inference_time+=time.monotonic()-started
         if time.monotonic()-tick>8:
-            chip=dict(rank=rank,active=len(e),evaluations=count,allocated_GiB=round(torch.cuda.max_memory_allocated()/2**30,2))
+            chip=dict(rank=rank,batch_mean=round(count/calls,1),eval_per_sec=round(count/(time.monotonic()-tick),1),
+                      service_pct=round(100*inference_time/(time.monotonic()-tick)),allocated_GiB=round(torch.cuda.max_memory_allocated()/2**30,2))
             try: chip["utilization"]=int(torch.cuda.utilization(device))
             except Exception: pass
             atomic_json(CACHE/f"gpu-{rank}.json",chip);tick=time.monotonic()
+            count=calls=0;inference_time=0.
 
 
 class StopShard(BaseException):
@@ -393,9 +408,8 @@ def worker(rank,run):
     canceled=threading.Event()
     settings=RelaxationSettings()
     gpu=subprocess.Popen([os.environ["CF_GPU_PY"],__file__,"--gpu",str(rank)],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    db=db_open(run)
-    inputs=sqlite3.connect(f"file:{CACHE}/initial-v1.sqlite?mode=ro",uri=True)
-    lanes=min(12,len(ids))
+    max_lanes=48
+    lanes=min(max_lanes,len(ids))
     class MaterialMap:
         def __init__(self,conn): self.conn=conn
         def __getitem__(self,mid):
@@ -428,7 +442,7 @@ def worker(rank,run):
         try:
             run_discovery_shard(calculator=CrystalCalculator(),model_key="crystalfold",
                 atoms_by_id=MaterialMap(conn),assigned_material_ids=ids[i::lanes],shard_path=str(path),
-                shard_index=rank*12+i,n_shards=int(os.environ["CF_GPU_COUNT"])*12,
+                shard_index=rank*max_lanes+i,n_shards=int(os.environ["CF_GPU_COUNT"])*max_lanes,
                 settings=settings,dataset_material_ids=universe,
                 runtime=dict(device="cuda",backend="external-pytorch",hardware="NVIDIA GPU",versions={"matbench-discovery":version("matbench-discovery")}))
         finally: conn.close()
@@ -445,7 +459,7 @@ def worker(rank,run):
             if not all(np.isfinite(x).all() for x in (e,f,s)):
                 future.set_exception(ValueError("Nonfinite model prediction"))
             else: future.set_result((e,f,s))
-    def harvest(paths,offsets):
+    def harvest(paths,offsets,db,inputs):
         rows=[]
         for i,path in enumerate(paths):
             if not path.exists(): continue
@@ -468,9 +482,20 @@ def worker(rank,run):
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
         paths=[Path(tmp)/f"shard-{i}.jsonl" for i in range(lanes)]
         offsets=[0]*lanes
+        finished=threading.Event()
+        def save_finished():
+            db=db_open(run)
+            inputs=sqlite3.connect(f"file:{CACHE}/initial-v1.sqlite?mode=ro",uri=True)
+            try:
+                while not finished.wait(2):
+                    harvest(paths,offsets,db,inputs)
+                harvest(paths,offsets,db,inputs)
+            finally:
+                db.close();inputs.close()
         pool=ThreadPoolExecutor(max_workers=lanes)
+        writer=ThreadPoolExecutor(max_workers=1)
+        saved=writer.submit(save_finished)
         futures=[pool.submit(lane,i,path) for i,path in enumerate(paths)]
-        tick=0
         try:
             while not all(x.done() for x in futures):
                 if (CACHE/"stop").exists(): break
@@ -478,20 +503,26 @@ def worker(rank,run):
                     if x.done(): x.result()
                 try: jobs=[requests.get(timeout=.03)]
                 except queue.Empty: jobs=[]
-                deadline=time.monotonic()+.003
-                while jobs and len(jobs)<lanes and time.monotonic()<deadline:
-                    try: jobs.append(requests.get(timeout=max(0,deadline-time.monotonic())))
-                    except queue.Empty: break
+                # Give ready crystals a chance to join one call; do not wait for
+                # the slowest optimizer. Other lanes prepare their next steps concurrently.
+                target=min(32,lanes)
+                deadline=time.monotonic()+.012
+                while jobs and len(jobs)<target:
+                    try: jobs.append(requests.get_nowait())
+                    except queue.Empty:
+                        left=deadline-time.monotonic()
+                        if left<=0: break
+                        try: jobs.append(requests.get(timeout=left))
+                        except queue.Empty: break
                 if jobs: batch(jobs)
-                if time.monotonic()-tick>3:
-                    harvest(paths,offsets);tick=time.monotonic()
+                if saved.done(): saved.result()
             if not (CACHE/"stop").exists():
                 for x in futures: x.result()
         finally:
             canceled.set();pool.shutdown(wait=True)
             gpu.stdin.close();gpu.wait()
-            harvest(paths,offsets)
-            db.close();inputs.close()
+            finished.set()
+            writer.shutdown(wait=True);saved.result()
 
 
 def references():
@@ -664,7 +695,10 @@ def render_board(d):
         if not d.get("baseline"): parts.append("<p>Comparison predictions unavailable.</p>")
     if d.get("workers"):
         parts.append("<section><h4>Hardware</h4>")
-        parts.append(" &nbsp; · &nbsp; ".join(f"GPU {c['rank']} &nbsp; {c.get('utilization','—')}% &nbsp; {c['allocated_GiB']} GiB peak" for c in d["workers"]))
+        parts.append("<table><tr><th>Device</th><th>GPU use</th><th>Crystals/call</th><th>Force evaluations/s</th><th>Service busy¹</th><th>Peak GiB</th></tr>")
+        for c in d["workers"]:
+            parts.append(f"<tr><td>GPU {c['rank']}</td><td>{c.get('utilization','—')}%</td><td>{c['batch_mean']}</td><td>{c['eval_per_sec']}</td><td>{c['service_pct']}%</td><td>{c['allocated_GiB']}</td></tr>")
+        parts.append("</table><small>¹ Time the inference process spends evaluating and returning batches.</small>")
         parts.append("</section>")
     return "".join(parts)+"</div>"
 
@@ -691,7 +725,7 @@ def notebook():
         if not f.exists(): return
         d=json.loads(f.read_text())
         board.update(HTML(render_board(d)))
-    env=dict(os.environ,OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",MKL_NUM_THREADS="1",PYTHONUNBUFFERED="1")
+    env=dict(os.environ,OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",MKL_NUM_THREADS="1",TQDM_DISABLE="1",PYTHONUNBUFFERED="1")
     log=OUTPUT/"setup.log"
     with log.open("w") as out:
         proc=subprocess.Popen([sys.executable,str(source),"--control"],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
