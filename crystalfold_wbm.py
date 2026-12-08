@@ -250,7 +250,7 @@ def bootstrap(source):
              MBD_CACHE_DIR=str(CACHE/"official-data"))
     py=CACHE/"official-env/bin/python"
     if not py.exists(): subprocess.run([uv,"venv","--python","3.14",str(py.parent.parent)],check=True)
-    subprocess.run([uv,"pip","install","--python",str(py),"matbench-discovery==1.4.0","greenlet>=3.3,<4"],check=True)
+    subprocess.run([uv,"pip","install","--python",str(py),"matbench-discovery==1.4.0","ase==3.30.0","greenlet>=3.3,<4"],check=True)
     target=Path(env["MBD_CACHE_DIR"])/"wbm/2026-11-19-wbm-summary.csv.gz"
     target.parent.mkdir(parents=True,exist_ok=True)
     if not target.exists(): os.link(fetch("summary"),target)
@@ -298,14 +298,32 @@ def pack(states,graphs):
     i=np.concatenate(src)
     arrays=dict(z=z,pos=pos.reshape(-1,3),cell=np.asarray(cs,np.float32),volume=np.asarray(vol,np.float32),
                 src=i,dst=np.concatenate(dst),image=np.concatenate(images).astype(np.float32),edge_mask=np.ones(len(i),np.float32))
+    # The inverse deformation and volume are tiny compared with the neighbor graph.
+    # Identity placeholders let exceptional cells use ASE's full CPU implementation.
+    identity=np.eye(3)
+    contexts=[state.get("filter_context") for state in states]
+    arrays["log_deform"]=np.stack([ctx[2] if ctx else identity*0 for ctx in contexts])
+    arrays["virial_transform"]=np.stack([ctx[3] if ctx else identity for ctx in contexts])
     return arrays
+
+
+def cell_forces(log_deform,virial_transform,stress):
+    # Adjoint of the exponential derivative. The upper right block gives all
+    # nine cell forces together, including for nonsymmetric deformations.
+    a=log_deform.transpose(-1,-2)
+    g=stress.detach().double() @ virial_transform
+    scale=g.abs().amax(dim=(-1,-2),keepdim=True).clamp_min(1.)
+    upper=torch.cat((a,g/scale),dim=-1)
+    lower=torch.cat((torch.zeros_like(a),a),dim=-1)
+    return torch.matrix_exp(torch.cat((upper,lower),dim=-2))[:,:3,3:]*scale
 
 
 def infer(model,arrays,device):
     batch={k:torch.from_numpy(v).to(device) for k,v in arrays.items()}
     with torch.enable_grad():
         e,f,stress=model(batch,False)
-    return [x.detach().cpu().numpy() for x in (e[:,-1],f,stress)]
+    cf=cell_forces(batch["log_deform"],batch["virial_transform"],stress)
+    return [x.detach().cpu().numpy() for x in (e[:,-1],f,stress,cf)]
 
 
 def prediction(s,energy,compat,refs,converged):
@@ -369,10 +387,10 @@ def gpu_service(rank):
     while (arrays:=recv_arrays(sys.stdin.buffer)) is not None:
         started=time.monotonic()
         try:
-            e,f,s=infer(model,arrays,device)
+            e,f,s,cf=infer(model,arrays,device)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache();send_arrays(sys.stdout.buffer,dict(oom=np.array(1)));continue
-        send_arrays(sys.stdout.buffer,dict(e=e,f=f,s=s))
+        send_arrays(sys.stdout.buffer,dict(e=e,f=f,s=s,cf=cf))
         count+=len(e);calls+=1
         inference_time+=time.monotonic()-started
         if time.monotonic()-tick>8:
@@ -394,12 +412,61 @@ def reuse_cell_gradients():
     from matbench_discovery.ase_relax import CELL_FILTERS
     from ase.filters import FrechetCellFilter
     class CachedFrechetCellFilter(FrechetCellFilter):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs)
+            from ase import __version__ as ase_version
+            self._cf_scale=np.eye(3)*np.log(len(self.atoms))
+            u=getattr(self,"_utility",None)
+            self._cf_default=(ase_version=="3.30.0" and u is not None and u.mask3x3.all() and not u.scalar_pressure and
+                              not u.hydrostatic_strain and not u.constant_volume)
+            initial=self.atoms.cell.array
+            log=np.zeros((3,3)) if self._cf_default and np.array_equal(initial,u.orig_cell) else None
+            self._record_deformation(log)
+
+        def _record_deformation(self,log):
+            from ase.units import GPa
+            a=self.atoms
+            ctx=None
+            if (self._cf_default and not a.constraints and log is not None
+                    and np.linalg.norm(log)<=1):
+                # After removing ASE’s scalar cell factor, this is log(F).
+                # This bound keeps it on the principal logarithm branch.
+                f=self._utility.deform_grad(a.cell)
+                transform=(-a.cell.volume*GPa)*np.linalg.inv(f.T)
+                ctx=(a.cell.array.copy(),f,log.copy(),transform)
+            self._cf_context=ctx
+            a.calc.filter_context=ctx
+
+        def set_positions(self,new,**kwargs):
+            super().set_positions(new,**kwargs)
+            log=new[-3:]/self.exp_cell_factor-np.eye(3)*np.log(self.cell_factor)
+            self._record_deformation(log if not kwargs else None)
+
+        def _context(self):
+            ctx=self._cf_context
+            if ctx is not None and np.array_equal(ctx[0],self.atoms.cell.array):
+                return ctx
+
+        def get_positions(self):
+            ctx=self._context()
+            if ctx is None: return super().get_positions()
+            pos=np.linalg.solve(ctx[1],self.atoms.positions.T).T
+            return np.concatenate((pos,(ctx[2]+self._cf_scale)*self.exp_cell_factor))
+
         def get_forces(self,**kwargs):
             if kwargs: return super().get_forces(**kwargs)
             a=self.atoms
             key=(id(a.calc),a.positions.tobytes(),a.cell.array.tobytes(),a.numbers.tobytes())
             if getattr(self,"_cf_force_key",None)!=key:
-                self._cf_forces=super().get_forces().copy()
+                ctx=self._context()
+                gradient=None
+                if ctx is not None:
+                    atomic=a.get_forces()
+                    used,cell=getattr(a.calc,"filtered_result",(None,None))
+                    if used is ctx and np.isfinite(cell).all():
+                        gradient=np.concatenate((atomic@ctx[1],cell/self.exp_cell_factor))
+                        self.stress=a.get_stress()
+                self._cf_forces=super().get_forces().copy() if gradient is None else gradient
                 self._cf_force_key=key
             return self._cf_forces.copy()
     CELL_FILTERS["FrechetCellFilter"]=CachedFrechetCellFilter
@@ -448,12 +515,15 @@ def worker(rank,run):
                 self.neighbor_id=atoms.info.get("material_id")
             state=self.neighbor_cache
             state["atoms"]=self.atoms
+            ctx=getattr(self,"filter_context",None)
+            state["filter_context"]=ctx if ctx is not None and np.array_equal(ctx[0],atoms.cell.array) else None
             g=graph(state)
             # Suspend just this optimizer, in its producer thread, until its
             # group has a force request from every live crystal.
             answer=getcurrent().parent.switch((state,g))
             if isinstance(answer,Exception): raise answer
-            e,forces,s=answer
+            e,forces,s,cell=answer
+            self.filtered_result=(state["filter_context"],cell)
             self.results=dict(energy=float(e),forces=forces.astype(float),stress=s.astype(float)*GPa)
     def lane(i,path):
         conn=sqlite3.connect(f"file:{CACHE}/initial-v1.sqlite?mode=ro",uri=True)
@@ -507,7 +577,7 @@ def worker(rank,run):
             e=ans["e"][idx]; f=ans["f"][idx,:len(state["atoms"])]; s=ans["s"][idx]
             if not all(np.isfinite(x).all() for x in (e,f,s)):
                 answers.append(ValueError("Nonfinite model prediction"))
-            else: answers.append((e,f,s))
+            else: answers.append((e,f,s,ans["cf"][idx]))
         return answers
     def harvest(paths,offsets,db,inputs):
         rows=[]
